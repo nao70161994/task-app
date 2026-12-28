@@ -46,12 +46,37 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y fonts-noto-cjk
           cp /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc .
+      - name: Prepare stable Android SDK for test APK
+        run: |
+          set -euo pipefail
+          # Use a fresh SDK root so no preinstalled preview build-tools can win version selection.
+          SDK="$RUNNER_TEMP/task-app-sdk"
+          mkdir -p "$SDK/cmdline-tools"
+          cp -RL "$ANDROID_HOME/cmdline-tools/latest" "$SDK/cmdline-tools/latest"
+          cp -R "$ANDROID_HOME/licenses" "$SDK/licenses"
+          # Buildozer's SDK manager lookup uses the legacy tools/bin path.
+          ln -s cmdline-tools/latest "$SDK/tools"
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" --channel=0 \
+            "platform-tools" "platforms;android-33" "build-tools;37.0.0"
+          test -x "$SDK/build-tools/37.0.0/aidl"
+          test -f "$SDK/platforms/android-33/android.jar"
+          test -x "$SDK/platform-tools/adb"
+          test -x "$SDK/tools/bin/sdkmanager"
       - name: Build test APK (never published as an update)
         run: |
+          set -euo pipefail
+          # Do not let Buildozer select the newest release candidate or install missing SDK packages.
+          # This is only the disposable debug checkout; the release job checks out its own spec.
+          sed -i '/^android.api = 33$/a android.skip_update = True' buildozer.spec
+          grep -Fxq 'android.skip_update = True' buildozer.spec
           docker run --rm \
+            -v "$RUNNER_TEMP/task-app-sdk:/home/user/.buildozer/android/platform/android-sdk" \
             -v "$GITHUB_WORKSPACE:/home/user/hostcwd" \
             kivy/buildozer@sha256:d5b9d1b5e3241fc6ec8eb78b8ecff9e975054645e26c07075c0a60d18c471c1f android debug
+          test -n "$(find bin -maxdepth 1 -name '*.apk' -type f -size +0c -print -quit)"
       - uses: actions/upload-artifact@v4
+        # This public repository's PR build is validation only: do not distribute its APK.
+        if: github.event_name != 'pull_request'
         with:
           name: task-app-test-debug
           path: bin/*.apk
