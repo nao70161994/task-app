@@ -42,22 +42,23 @@ TAG_COLORS = [
 
 
 def _next_due(due_str, repeat):
-    if not due_str or repeat == 'none':
+    if repeat == 'none':
         return due_str
     try:
         d = date.fromisoformat(due_str)
-    except ValueError:
-        return due_str
-    if repeat == 'daily':
-        d += timedelta(days=1)
-    elif repeat == 'weekly':
-        d += timedelta(weeks=1)
-    elif repeat == 'monthly':
-        month = d.month + 1
-        year = d.year + (month - 1) // 12
-        month = ((month - 1) % 12) + 1
-        max_day = calendar.monthrange(year, month)[1]
-        d = d.replace(year=year, month=month, day=min(d.day, max_day))
+        if d.isoformat() != due_str:
+            return None
+        if repeat == 'daily':
+            d += timedelta(days=1)
+        elif repeat == 'weekly':
+            d += timedelta(weeks=1)
+        elif repeat == 'monthly':
+            year = d.year + (d.month == 12)
+            month = d.month % 12 + 1
+            max_day = calendar.monthrange(year, month)[1]
+            d = d.replace(year=year, month=month, day=min(d.day, max_day))
+    except (ValueError, OverflowError):
+        return None
     return d.isoformat()
 
 
@@ -184,8 +185,54 @@ class TaskApp(App):
         )
         self._render()
 
+    def _visible_tasks(self):
+        return [
+            (i, t) for i, t in enumerate(self.tasks)
+            if not (self.hide_done and t['done'])
+            and (not self.search_text or self.search_text in t['text'].lower())
+            and (not self.filter_priority or t.get('priority', 'medium') == self.filter_priority)
+            and (not self.filter_category or t.get('category', '') == self.filter_category)
+            and (not self.filter_tag or self.filter_tag in t.get('tags', []))
+        ]
+
     def _delete_done(self, *_):
-        self.tasks = [t for t in self.tasks if not t['done']]
+        targets = [(i, t) for i, t in self._visible_tasks() if t['done']]
+        if not targets:
+            self._message('完了を削除', '表示中の完了タスクはありません。')
+            return
+
+        content = BoxLayout(orientation='vertical', padding=dp(12), spacing=dp(8))
+        count = len(targets)
+        prompt = Label(text=f'表示中の完了タスクを{count}件削除しますか？',
+                       halign='center', valign='middle', font_size=dp(14))
+        prompt.bind(size=prompt.setter('text_size'))
+        content.add_widget(prompt)
+        buttons = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        cancel = Button(text='キャンセル')
+        confirm = Button(text=f'{count}件削除', background_color=(0.7, 0.2, 0.2, 1))
+        buttons.add_widget(cancel)
+        buttons.add_widget(confirm)
+        content.add_widget(buttons)
+        popup = Popup(title='完了を削除', content=content, size_hint=(0.95, 0.45))
+
+        def delete_confirmed(_):
+            confirm.disabled = True
+            popup.dismiss()
+            self._delete_confirmed_tasks(targets)
+
+        cancel.bind(on_press=lambda _: popup.dismiss())
+        confirm.bind(on_press=delete_confirmed)
+        popup.open()
+
+    def _delete_confirmed_tasks(self, targets):
+        current = [(i, t) for i, t in self._visible_tasks() if t['done']]
+        if len(current) != len(targets) or any(
+                i != j or task is not original
+                for (i, task), (j, original) in zip(current, targets)):
+            self._message('完了を削除', '対象が変わりました。一覧を確認してください。')
+            return
+        removed = {i for i, _ in targets}
+        self.tasks[:] = [task for i, task in enumerate(self.tasks) if i not in removed]
         self._save()
         self._render()
 
@@ -370,7 +417,7 @@ class TaskApp(App):
                 size_hint_y=None,
                 height=dp(40),
             )
-            sub_btn.bind(on_press=lambda _: self._open_subtask_popup(idx, popup))
+            sub_btn.bind(on_press=lambda _: self._open_subtask_popup(idx, sub_btn))
             content.add_widget(sub_btn)
 
         btn_row = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
@@ -385,17 +432,22 @@ class TaskApp(App):
             if not text:
                 return
             raw_tags = [t.strip() for t in tags_input.text.split(',') if t.strip()]
+            # A failed subtask save can replace the in-memory task with a snapshot.
+            current = self.tasks[idx] if idx is not None else {}
             data = {
-                **(task or {}),
+                **current,
                 'text':     text,
-                'done':     task['done'] if task else False,
+                'done':     current.get('done', False),
                 'priority': label_to_pri[priority_spinner.text],
                 'due':      due_input.text.strip(),
                 'repeat':   REPEAT_VALUES[repeat_spinner.text],
                 'category': cat_input.text.strip(),
                 'tags':     raw_tags,
-                'subtasks': task.get('subtasks', []) if task else [],
+                'subtasks': current.get('subtasks', []),
             }
+            if _next_due(data['due'], data['repeat']) is None:
+                self._invalid_repeat_date()
+                return
             if idx is not None:
                 self.tasks[idx] = data
             else:
@@ -412,8 +464,7 @@ class TaskApp(App):
 
     # ── サブタスク管理ポップアップ ────────────────────────────
 
-    def _open_subtask_popup(self, task_idx, parent_popup):
-        parent_popup.dismiss()
+    def _open_subtask_popup(self, task_idx, sub_btn):
         task = self.tasks[task_idx]
 
         content = BoxLayout(orientation='vertical', padding=dp(10), spacing=dp(6))
@@ -426,6 +477,7 @@ class TaskApp(App):
         def refresh_subs():
             nonlocal task
             task = self.tasks[task_idx]
+            sub_btn.text = f"サブタスク管理 ({len(task.get('subtasks', []))}件)"
             sub_layout.clear_widgets()
             for si, sub in enumerate(task.get('subtasks', [])):
                 row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(4))
@@ -495,8 +547,8 @@ class TaskApp(App):
             if not text:
                 return
             task.setdefault('subtasks', []).append({'text': text, 'done': False})
-            new_sub_input.text = ''
-            self._save()
+            if self._save():
+                new_sub_input.text = ''
             self._render()
             refresh_subs()
 
@@ -526,11 +578,19 @@ class TaskApp(App):
 
     # ── タスク操作 ────────────────────────────────────────────
 
+    def _invalid_repeat_date(self):
+        self._message('繰り返しの期限日',
+                      '次の期限を計算できません。期限日をYYYY-MM-DD形式で入力してください。')
+
     def toggle(self, idx):
         task = self.tasks[idx]
         repeat = task.get('repeat', 'none')
         if repeat != 'none' and not task['done']:
-            task['due'] = _next_due(task.get('due', ''), repeat)
+            next_due = _next_due(task.get('due', ''), repeat)
+            if next_due is None:
+                self._invalid_repeat_date()
+                return
+            task['due'] = next_due
         else:
             task['done'] = not task['done']
         self._save()
@@ -542,16 +602,22 @@ class TaskApp(App):
         self._render()
 
     def move_up(self, idx):
-        if idx > 0:
-            self.tasks[idx], self.tasks[idx - 1] = self.tasks[idx - 1], self.tasks[idx]
-            self._save()
-            self._render()
+        self._move_visible(idx, -1)
 
     def move_down(self, idx):
-        if idx < len(self.tasks) - 1:
-            self.tasks[idx], self.tasks[idx + 1] = self.tasks[idx + 1], self.tasks[idx]
-            self._save()
-            self._render()
+        self._move_visible(idx, 1)
+
+    def _move_visible(self, idx, direction):
+        indices = [i for i, _ in self._visible_tasks()]
+        if idx not in indices:
+            return
+        destination = indices.index(idx) + direction
+        if not 0 <= destination < len(indices):
+            return
+        other = indices[destination]
+        self.tasks[idx], self.tasks[other] = self.tasks[other], self.tasks[idx]
+        self._save()
+        self._render()
 
     def _cycle_task_priority(self, idx):
         cur = self.tasks[idx].get('priority', 'medium')
@@ -617,14 +683,7 @@ class TaskApp(App):
             self.tag_row.add_widget(tbtn)
 
         # 表示するタスクを絞り込み
-        visible = [
-            (i, t) for i, t in enumerate(self.tasks)
-            if not (self.hide_done and t['done'])
-            and (not self.search_text or self.search_text in t['text'].lower())
-            and (not self.filter_priority or t.get('priority', 'medium') == self.filter_priority)
-            and (not self.filter_category or t.get('category', '') == self.filter_category)
-            and (not self.filter_tag or self.filter_tag in t.get('tags', []))
-        ]
+        visible = self._visible_tasks()
 
         self.list_layout.clear_widgets()
         for i, task in visible:
@@ -838,6 +897,9 @@ class TaskApp(App):
         return True
 
     def _storage_message(self, message):
+        self._message('データ保存', message)
+
+    def _message(self, title, message):
         from kivy.clock import Clock
         def show(_):
             content = BoxLayout(orientation='vertical', padding=dp(12), spacing=dp(8))
@@ -846,7 +908,7 @@ class TaskApp(App):
             content.add_widget(label)
             close = Button(text='閉じる', size_hint_y=None, height=dp(44))
             content.add_widget(close)
-            popup = Popup(title='データ保存', content=content, size_hint=(0.9, 0.6))
+            popup = Popup(title=title, content=content, size_hint=(0.9, 0.6))
             close.bind(on_press=lambda _: popup.dismiss())
             popup.open()
         Clock.schedule_once(show)
